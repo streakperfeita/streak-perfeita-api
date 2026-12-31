@@ -1,0 +1,16 @@
+services:
+  pocketbase:
+    build: .
+    restart: unless-stopped
+    command: ["serve", "--http=0.0.0.0:8090", "--dir=/pb_data", "--hooksDir=/pb_hooks", "--origins=https://streakperfeita.com.br,https://www.streakperfeita.com.br"]
+    volumes:
+      - pb_data_v2:/pb_data
+    expose:
+      - "8090"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+volumes:
+  pb_data_v2:
