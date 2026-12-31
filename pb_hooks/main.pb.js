@@ -1,0 +1,296 @@
+// Rotas e travas Streak Perfeita (cópia local; fase 4).
+// Substituem as RPCs fila_* / broadcast_ativo e a Edge Function premium-pix.
+// Token do moderador: guardado só como hash SHA-256 em fila_filas.token_mod_hash.
+// As travas onRecord* fazem o papel fino do RLS: autor forçado pela sessão,
+// papel/premium/comissão só o dono (ou servidor) muda, chave de settings só
+// a do próprio usuário, divulgação só com liberação.
+
+
+/* ---------------- RPCs (formato do site: POST /api/sp/rpc/<nome>) ---------------- */
+routerAdd("POST", "/api/sp/rpc/{nome}", (e) => {
+  const lib = require(`${__hooks}/lib.js`);
+  const nome = e.request.pathValue("nome");
+  const b = e.requestInfo().body || {};
+  const precisaLogin = () => e.json(401, { erro: "precisa estar logado" });
+  const tokenInvalido = () => e.json(403, { erro: "link de moderador invalido" });
+
+  if (nome === "fila_publica") {
+    const fila = lib.filaDoUsuario(b.p_username || "");
+    return e.json(200, fila ? lib.filaJSON(fila, false) : null);
+  }
+  if (nome === "broadcast_ativo") {
+    return e.json(200, lib.broadcastAtivo(b.p_username || ""));
+  }
+  if (nome.startsWith("fila_mod_")) {
+    const fila = lib.filaPorToken(b.p_token || "");
+    if (nome === "fila_mod_ler") return e.json(200, fila ? lib.filaJSON(fila, true) : null);
+    if (!fila) return tokenInvalido();
+    if (nome === "fila_mod_adicionar") {
+      const rec = lib.adicionarPedido(fila, b);
+      return e.json(200, { id: rec.id, ok: true });
+    }
+    if (nome === "fila_mod_joguei") {
+      const rec = lib.joguei(fila, b.p_id);
+      return e.json(200, rec ? { id: rec.id, jogadas: rec.get("jogadas"), concluido: !!rec.get("concluido") } : null);
+    }
+    if (nome === "fila_mod_remover") return e.json(200, lib.remover(fila, b.p_id));
+    if (nome === "fila_mod_pausar") { fila.set("pausada", !!b.p_pausada); $app.save(fila); return e.json(200, true); }
+    if (nome === "fila_mod_limpar") return e.json(200, lib.limpar(fila));
+  }
+  if (nome.startsWith("fila_dono_") || nome === "fila_gerar_token_mod" || nome === "fila_revogar_token_mod") {
+    if (!e.auth) return precisaLogin();
+    if (nome === "fila_dono_garantir") {
+      let fila = lib.filaDoDono(e.auth.id);
+      if (fila) return e.json(200, { username: fila.get("username"), pausada: !!fila.get("pausada"), formato: fila.get("formato") || "carta" });
+      const base = require(`${__hooks}/lib.js`).slug(b.p_username) || require(`${__hooks}/lib.js`).slug(e.auth.get("username")) || "streamer";
+      for (let i = 0; i < 20; i++) {
+        const candidato = i === 0 ? base : base + "-" + (i + 1);
+        if (lib.filaDoUsuario(candidato)) continue;
+        fila = new Record($app.findCollectionByNameOrId("fila_filas"));
+        fila.set("dono", e.auth.id); fila.set("username", candidato);
+        fila.set("pausada", false); fila.set("formato", "carta");
+        try { $app.save(fila); break; } catch (err) { fila = lib.filaDoDono(e.auth.id); if (fila) break; }
+      }
+      if (!fila) return e.json(500, { erro: "não consegui criar a fila" });
+      return e.json(200, { username: fila.get("username"), pausada: false, formato: "carta" });
+    }
+    const fila = lib.filaDoDono(e.auth.id);
+    if (!fila) return e.json(404, { erro: "fila ainda nao criada" });
+    if (nome === "fila_dono_ler") return e.json(200, lib.filaJSON(fila, true));
+    if (nome === "fila_dono_adicionar") {
+      const rec = lib.adicionarPedido(fila, b);
+      return e.json(200, { id: rec.id, ok: true });
+    }
+    if (nome === "fila_dono_joguei") {
+      const rec = lib.joguei(fila, b.p_id);
+      return e.json(200, rec ? { id: rec.id, jogadas: rec.get("jogadas"), concluido: !!rec.get("concluido") } : null);
+    }
+    if (nome === "fila_dono_remover") return e.json(200, lib.remover(fila, b.p_id));
+    if (nome === "fila_dono_pausar") { fila.set("pausada", !!b.p_pausada); $app.save(fila); return e.json(200, true); }
+    if (nome === "fila_dono_limpar") return e.json(200, lib.limpar(fila));
+    if (nome === "fila_dono_formato") {
+      if (b.p_formato !== "carta" && b.p_formato !== "faixa") return e.json(400, { erro: "formato invalido" });
+      fila.set("formato", b.p_formato); $app.save(fila); return e.json(200, true);
+    }
+    if (nome === "fila_gerar_token_mod") {
+      const token = $security.randomString(48);
+      fila.set("token_mod_hash", $security.sha256(token));
+      $app.save(fila);
+      return e.json(200, token);
+    }
+    if (nome === "fila_revogar_token_mod") {
+      fila.set("token_mod_hash", ""); $app.save(fila); return e.json(200, true);
+    }
+  }
+  return e.json(404, { erro: "função desconhecida: " + nome });
+});
+
+/* rotas da fase 3 (compat com testes/ferramentas) */
+routerAdd("GET", "/api/sp/fila-publica", (e) => {
+  const lib = require(`${__hooks}/lib.js`);
+  const fila = lib.filaDoUsuario(e.request.url.query().get("u") || "");
+  if (!fila) return e.json(200, { pausada: false, formato: "carta", pedidos: [] });
+  return e.json(200, lib.filaJSON(fila, false));
+});
+routerAdd("GET", "/api/sp/fila-mod", (e) => {
+  const lib = require(`${__hooks}/lib.js`);
+  const fila = lib.filaPorToken(e.request.url.query().get("token") || "");
+  if (!fila) return e.json(403, { erro: "Link do moderador inválido." });
+  return e.json(200, lib.filaJSON(fila, true));
+});
+routerAdd("POST", "/api/sp/fila-mod/adicionar", (e) => {
+  const lib = require(`${__hooks}/lib.js`);
+  const body = e.requestInfo().body || {};
+  const fila = lib.filaPorToken(body.token || "");
+  if (!fila) return e.json(403, { erro: "Link do moderador inválido." });
+  const rec = lib.adicionarPedido(fila, body);
+  return e.json(200, { ok: true, id: rec.id });
+});
+routerAdd("GET", "/api/sp/broadcast-ativo", (e) => {
+  const lib = require(`${__hooks}/lib.js`);
+  return e.json(200, { ativo: lib.broadcastAtivo(e.request.url.query().get("u") || "") });
+});
+
+/* premium-pix: na cópia local NÃO chama Mercado Pago e NÃO libera nada.
+   Cria o pedido pendente e devolve um copia-e-cola de teste claramente
+   marcado, para o fluxo da tela andar até onde o local permite.
+   Produção: criar cobrança no Mercado Pago, conferir pagamento na API,
+   estender premium_until/broadcast_until, gravar comissão do parceiro. */
+routerAdd("POST", "/api/sp/premium-pix", (e) => {
+  if (!e.auth) return e.json(401, { erro: "Entra na tua conta primeiro." });
+  const body = e.requestInfo().body || {};
+  const planos = { "mensal": 990, "temporada": 2290,
+                   "broadcast-mensal": 990, "broadcast-temporada": 2290 };
+  if (body.action === "status") {
+    let rec = null;
+    try { rec = $app.findRecordById("premium_orders", String(body.order_id || "")); } catch (err) {}
+    if (!rec || rec.get("comprador") !== e.auth.id) return e.json(404, { erro: "pedido não encontrado" });
+    return e.json(200, { status: rec.get("status") || "pendente", teste_local: true });
+  }
+  const plano = body.plan || body.plano;
+  if (!planos[plano]) return e.json(400, { erro: "Plano inválido." });
+  const broadcast = plano.startsWith("broadcast") || body.produto === "broadcast";
+  const ref = require(`${__hooks}/lib.js`).slug(body.ref || "");
+  let parceiro = null;
+  if (ref) {
+    const cards = $app.findRecordsByFilter("partner_cards",
+      "slug = {:r} || ref = {:r}", "", 1, 0, { r: ref });
+    if (cards.length && cards[0].get("bio") !== "__removido__") parceiro = cards[0];
+  }
+  const rec = new Record($app.findCollectionByNameOrId("premium_orders"));
+  rec.set("comprador", e.auth.id);
+  rec.set("user_id_texto", e.auth.id);
+  rec.set("username", e.auth.get("username") || "");
+  rec.set("produto", broadcast ? "broadcast" : "premium");
+  rec.set("product", broadcast ? "broadcast" : "premium");
+  rec.set("plano", plano); rec.set("plan", plano);
+  rec.set("valor_centavos", planos[plano]); rec.set("amount_cents", planos[plano]);
+  rec.set("partner_code", parceiro ? (parceiro.get("ref") || parceiro.get("slug")) : "");
+  rec.set("partner_slug", parceiro ? parceiro.get("slug") : "");
+  rec.set("ref", parceiro ? (parceiro.get("ref") || parceiro.get("slug")) : "");
+  rec.set("status", "pendente");
+  rec.set("commission_status", parceiro ? "pendente" : "");
+  $app.save(rec);
+  return e.json(200, { ok: true, teste_local: true, order_id: rec.id,
+    amount_cents: planos[plano], valor_centavos: planos[plano],
+    partner_nome: parceiro ? parceiro.get("nome") : "",
+    pix_copia_cola: "TESTE-LOCAL-SEM-VALOR-" + rec.id,
+    pix_qr_base64: "",
+    expires_at: new Date(Date.now() + 30 * 60000).toISOString(),
+    aviso: "Cópia local: cobrança Pix real só no servidor de produção." });
+});
+
+/* ---------------- travas por coleção (RLS fino) ---------------- */
+
+// conta nova nasce usuário comum, sem premium/comissão forjados no cadastro
+onRecordCreateRequest((e) => {
+  if (!e.hasSuperuserAuth()) {
+    e.record.set("role", "user");
+    e.record.set("premium_until", null);
+    e.record.set("broadcast_until", null);
+    e.record.set("premium_plan", "");
+    e.record.set("can_post_promo", false);
+    e.record.set("comissao_pct", 0);
+    e.record.set("partner_code", "");
+    e.record.set("referred_by", "");
+    e.record.set("emailVisibility", false);
+  }
+  e.next();
+}, "users");
+
+// papel/validade/comissão: só o dono muda (e nunca o próprio papel aqui);
+// divulgação: dono/moderador; referred_by: a própria conta uma vez só
+onRecordUpdateRequest((e) => {
+  if (!e.hasSuperuserAuth() && e.auth) {
+    const orig = e.record.original();
+    const souDono = e.auth.get("role") === "owner";
+    const souMod = require(`${__hooks}/lib.js`).ehMod(e.auth);
+    if (!souDono) {
+      for (const campo of ["role", "premium_until", "broadcast_until", "premium_plan",
+                           "comissao_pct", "partner_code"]) {
+        e.record.set(campo, orig.get(campo));
+      }
+    }
+    if (!souMod) e.record.set("can_post_promo", orig.get("can_post_promo"));
+    if (orig.get("referred_by")) e.record.set("referred_by", orig.get("referred_by"));
+    if (e.record.id !== e.auth.id && !souMod) {
+      throw new ForbiddenError("só a própria conta, moderador ou dono edita este perfil");
+    }
+    // virou parceiro: código de afiliado nasce do nick, se ainda não tem
+    if (souDono && e.record.get("role") === "partner" && !e.record.get("partner_code")) {
+      e.record.set("partner_code", require(`${__hooks}/lib.js`).slug(e.record.get("username")));
+    }
+  }
+  e.next();
+}, "users");
+
+// feed: autor é quem está logado (nunca o que o cliente mandar);
+// divulgação só com liberação (can_post_promo) ou equipe
+onRecordCreateRequest((e) => {
+  if (!e.hasSuperuserAuth() && e.auth) {
+    e.record.set("autor", e.auth.id);
+    e.record.set("username", e.auth.get("username") || "");
+    if (e.record.get("text") && !e.record.get("texto")) e.record.set("texto", e.record.get("text"));
+    if (e.record.get("texto") && !e.record.get("text")) e.record.set("text", e.record.get("texto"));
+    if (e.record.get("type") === "divulgacao" && !e.auth.get("can_post_promo") && !require(`${__hooks}/lib.js`).ehMod(e.auth)) {
+      throw new ForbiddenError("divulgação no feed precisa de liberação da moderação");
+    }
+    e.record.set("liberado", true);
+  }
+  e.next();
+}, "feed_posts");
+onRecordUpdateRequest((e) => {
+  if (!e.hasSuperuserAuth() && e.auth && !require(`${__hooks}/lib.js`).ehMod(e.auth)) {
+    const orig = e.record.original();
+    e.record.set("autor", orig.get("autor"));
+    e.record.set("username", orig.get("username"));
+    e.record.set("type", orig.get("type"));
+  }
+  e.next();
+}, "feed_posts");
+
+// tickets: autor forçado, nasce aberto
+onRecordCreateRequest((e) => {
+  if (!e.hasSuperuserAuth() && e.auth) {
+    e.record.set("autor", e.auth.id);
+    e.record.set("username", e.auth.get("username") || "");
+    if (!e.record.get("status")) e.record.set("status", "aberto");
+    if (!e.record.get("numero")) {
+      e.record.set("numero", "SP-" + Date.now().toString(36).toUpperCase());
+    }
+    if (e.record.get("assunto") && !e.record.get("titulo")) e.record.set("titulo", e.record.get("assunto"));
+    if (e.record.get("mensagem") && !e.record.get("descricao")) e.record.set("descricao", e.record.get("mensagem"));
+  }
+  e.next();
+}, "tickets");
+
+// settings: dono tudo; logado só overlay:/ref:/parceiro: do próprio slug
+onRecordCreateRequest((e) => { require(`${__hooks}/lib.js`).travaSettings(e); e.next(); }, "site_settings");
+onRecordUpdateRequest((e) => { require(`${__hooks}/lib.js`).travaSettings(e); e.next(); }, "site_settings");
+
+// card de parceiro: dono tudo; parceiro só o card dele
+onRecordCreateRequest((e) => { require(`${__hooks}/lib.js`).travaCard(e); e.next(); }, "partner_cards");
+onRecordUpdateRequest((e) => { require(`${__hooks}/lib.js`).travaCard(e); e.next(); }, "partner_cards");
+
+// overlay: dono e slug forçados pela sessão
+onRecordCreateRequest((e) => { require(`${__hooks}/lib.js`).travaOverlay(e); e.next(); }, "overlay_state");
+onRecordUpdateRequest((e) => { require(`${__hooks}/lib.js`).travaOverlay(e); e.next(); }, "overlay_state");
+
+// SWF: dono forçado; validação (streak_validada/status aprovado) só mod/dono
+onRecordCreateRequest((e) => {
+  if (!e.hasSuperuserAuth() && e.auth) {
+    e.record.set("dono", e.auth.id);
+    e.record.set("owner_username", require(`${__hooks}/lib.js`).slug(e.auth.get("username")));
+    if (!require(`${__hooks}/lib.js`).ehMod(e.auth)) {
+      e.record.set("streak_validada", 0);
+      if (e.record.get("status_validacao") === "aprovado") e.record.set("status_validacao", "aguardando");
+    }
+  }
+  e.next();
+}, "swf_teams");
+onRecordUpdateRequest((e) => {
+  if (!e.hasSuperuserAuth() && e.auth && !require(`${__hooks}/lib.js`).ehMod(e.auth)) {
+    const orig = e.record.original();
+    e.record.set("dono", orig.get("dono"));
+    e.record.set("streak_validada", orig.get("streak_validada"));
+    e.record.set("validado_por", orig.get("validado_por"));
+    e.record.set("validado_em", orig.get("validado_em"));
+    if (e.record.get("status_validacao") === "aprovado" && orig.get("status_validacao") !== "aprovado") {
+      e.record.set("status_validacao", "aguardando");
+    }
+  }
+  e.next();
+}, "swf_teams");
+
+// pedidos premium: dono só marca comissão paga; o resto é do servidor
+onRecordUpdateRequest((e) => {
+  if (!e.hasSuperuserAuth()) {
+    const orig = e.record.original();
+    for (const campo of ["comprador", "username", "plan", "amount_cents", "partner_slug",
+                         "ref", "commission_pct", "commission_cents", "premium_until",
+                         "paid_at", "status", "produto", "product"]) {
+      e.record.set(campo, orig.get(campo));
+    }
+  }
+  e.next();
+}, "premium_orders");
