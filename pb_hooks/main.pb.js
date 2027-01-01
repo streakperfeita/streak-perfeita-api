@@ -111,24 +111,88 @@ routerAdd("GET", "/api/sp/broadcast-ativo", (e) => {
   return e.json(200, { ativo: lib.broadcastAtivo(e.request.url.query().get("u") || "") });
 });
 
-/* premium-pix: na cópia local NÃO chama Mercado Pago e NÃO libera nada.
-   Cria o pedido pendente e devolve um copia-e-cola de teste claramente
-   marcado, para o fluxo da tela andar até onde o local permite.
-   Produção: criar cobrança no Mercado Pago, conferir pagamento na API,
-   estender premium_until/broadcast_until, gravar comissão do parceiro. */
+/* premium-pix: cobrança real no Mercado Pago.
+   Token só no servidor: variável de ambiente MERCADO_PAGO_ACCESS_TOKEN
+   (ou MP_ACCESS_TOKEN) no Coolify. Sem token, erro honesto — nunca
+   devolve copia-e-cola de teste fingindo ser pagável.
+   Dono/parceiro já tem Premium liberado: não gera cobrança.
+   Pagamento confirmado na API do MP estende premium_until (ou
+   broadcast_until) e grava a comissão do parceiro no pedido. */
 routerAdd("POST", "/api/sp/premium-pix", (e) => {
   if (!e.auth) return e.json(401, { erro: "Entra na tua conta primeiro." });
   const body = e.requestInfo().body || {};
   const planos = { "mensal": 990, "temporada": 2290,
                    "broadcast-mensal": 990, "broadcast-temporada": 2290 };
+  const token = $os.getenv("MERCADO_PAGO_ACCESS_TOKEN") || $os.getenv("MP_ACCESS_TOKEN") || "";
+  const mp = (metodo, caminho, corpo, idempotencia) => {
+    const headers = { "Authorization": "Bearer " + token, "Content-Type": "application/json" };
+    if (idempotencia) headers["X-Idempotency-Key"] = idempotencia;
+    const res = $http.send({ url: "https://api.mercadopago.com" + caminho,
+      method: metodo, headers: headers,
+      body: corpo ? JSON.stringify(corpo) : "" });
+    return { status: res.statusCode, json: res.json || {} };
+  };
+  const fimTemporada = () => {
+    const agora = new Date();
+    if (agora.getFullYear() < 2027) return new Date(2027, 3, 1);
+    const fimMes = [2, 5, 8, 11].filter((m) => m >= agora.getMonth())[0];
+    return new Date(agora.getFullYear(), fimMes + 1, 1);
+  };
+  const liberar = (rec) => {
+    if (rec.get("status") === "pago") return;
+    const comprador = $app.findRecordById("users", rec.get("comprador"));
+    const broadcast = rec.get("produto") === "broadcast";
+    const campo = broadcast ? "broadcast_until" : "premium_until";
+    const atual = comprador.get(campo) ? new Date(comprador.get(campo)).getTime() : 0;
+    const ate = String(rec.get("plano")).includes("temporada")
+      ? fimTemporada()
+      : new Date(Math.max(Date.now(), atual) + 30 * 864e5);
+    comprador.set(campo, ate.toISOString());
+    if (!broadcast) comprador.set("premium_plan", rec.get("plano"));
+    $app.save(comprador);
+    rec.set("status", "pago");
+    rec.set("paid_at", new Date().toISOString());
+    rec.set("premium_until", ate.toISOString());
+    if (rec.get("partner_slug")) {
+      let pct = 35;
+      try {
+        const cards = $app.findRecordsByFilter("partner_cards",
+          "slug = {:s}", "", 1, 0, { s: rec.get("partner_slug") });
+        if (cards.length && cards[0].get("comissao_pct")) pct = cards[0].get("comissao_pct");
+      } catch (err) {}
+      rec.set("commission_pct", pct);
+      rec.set("commission_cents", Math.round(rec.get("amount_cents") * pct / 100));
+      rec.set("comissao_centavos", rec.get("commission_cents"));
+      if (!rec.get("commission_status")) rec.set("commission_status", "pendente");
+    }
+    $app.save(rec);
+  };
+
   if (body.action === "status") {
     let rec = null;
     try { rec = $app.findRecordById("premium_orders", String(body.order_id || "")); } catch (err) {}
     if (!rec || rec.get("comprador") !== e.auth.id) return e.json(404, { erro: "pedido não encontrado" });
-    return e.json(200, { status: rec.get("status") || "pendente", teste_local: true });
+    if (rec.get("status") !== "pago" && token) {
+      try {
+        const busca = mp("GET", "/v1/payments/search?external_reference=" +
+          encodeURIComponent(rec.id) + "&sort=date_created&criteria=desc");
+        const pagamentos = (busca.json && busca.json.results) || [];
+        if (pagamentos.some((p) => p.status === "approved")) liberar(rec);
+        else if (pagamentos.length && ["cancelled", "rejected"].includes(pagamentos[0].status)) {
+          rec.set("status", "cancelado"); $app.save(rec);
+        }
+      } catch (err) { /* rede oscilou: próxima conferência tenta de novo */ }
+    }
+    return e.json(200, { status: rec.get("status") || "pendente" });
   }
+
+  const papel = e.auth.get("role");
+  if (papel === "owner" || papel === "partner")
+    return e.json(403, { erro: "Premium já liberado na tua conta — não precisa gerar cobrança." });
   const plano = body.plan || body.plano;
   if (!planos[plano]) return e.json(400, { erro: "Plano inválido." });
+  if (!token)
+    return e.json(503, { erro: "A cobrança Pix ainda não está configurada no servidor. Nada foi cobrado — tenta mais tarde ou abre um ticket." });
   const broadcast = plano.startsWith("broadcast") || body.produto === "broadcast";
   const ref = require(`${__hooks}/lib.js`).slug(body.ref || "");
   let parceiro = null;
@@ -151,13 +215,31 @@ routerAdd("POST", "/api/sp/premium-pix", (e) => {
   rec.set("status", "pendente");
   rec.set("commission_status", parceiro ? "pendente" : "");
   $app.save(rec);
-  return e.json(200, { ok: true, teste_local: true, order_id: rec.id,
+
+  const expira = new Date(Date.now() + 30 * 60000);
+  let pagamento;
+  try {
+    pagamento = mp("POST", "/v1/payments", {
+      transaction_amount: planos[plano] / 100,
+      description: broadcast ? "Streak Perfeita — Broadcast" : "Streak Perfeita — Premium",
+      payment_method_id: "pix",
+      external_reference: rec.id,
+      date_of_expiration: expira.toISOString(),
+      payer: { email: e.auth.email() }
+    }, rec.id);
+  } catch (err) { pagamento = { status: 0, json: {} }; }
+  const dados = pagamento.json && pagamento.json.point_of_interaction &&
+    pagamento.json.point_of_interaction.transaction_data;
+  if (pagamento.status >= 300 || !dados || !dados.qr_code) {
+    rec.set("status", "cancelado"); $app.save(rec);
+    return e.json(502, { erro: "O Mercado Pago não gerou o Pix agora. Nada foi cobrado — tenta de novo em instantes." });
+  }
+  return e.json(200, { ok: true, order_id: rec.id,
     amount_cents: planos[plano], valor_centavos: planos[plano],
     partner_nome: parceiro ? parceiro.get("nome") : "",
-    pix_copia_cola: "TESTE-LOCAL-SEM-VALOR-" + rec.id,
-    pix_qr_base64: "",
-    expires_at: new Date(Date.now() + 30 * 60000).toISOString(),
-    aviso: "Cópia local: cobrança Pix real só no servidor de produção." });
+    pix_copia_cola: dados.qr_code,
+    pix_qr_base64: dados.qr_code_base64 || "",
+    expires_at: expira.toISOString() });
 });
 
 /* ---------------- travas por coleção (RLS fino) ---------------- */
@@ -208,8 +290,16 @@ onRecordUpdateRequest((e) => {
 // divulgação só com liberação (can_post_promo) ou equipe
 onRecordCreateRequest((e) => {
   if (!e.hasSuperuserAuth() && e.auth) {
-    e.record.set("autor", e.auth.id);
-    e.record.set("username", e.auth.get("username") || "");
+    // dono/moderador concedendo XP/prestígio grava em nome da conta alvo;
+    // qualquer outro post continua forçado para quem está logado
+    const linkEvento = String(e.record.get("link") || "");
+    const concessao = require(`${__hooks}/lib.js`).ehMod(e.auth) &&
+      /^sp-social:(prestigio(-set)?:\d+|xp:admin:-?\d+)$/.test(linkEvento) &&
+      e.record.get("username");
+    if (!concessao) {
+      e.record.set("autor", e.auth.id);
+      e.record.set("username", e.auth.get("username") || "");
+    }
     if (e.record.get("text") && !e.record.get("texto")) e.record.set("texto", e.record.get("text"));
     if (e.record.get("texto") && !e.record.get("text")) e.record.set("text", e.record.get("texto"));
     if (e.record.get("type") === "divulgacao" && !e.auth.get("can_post_promo") && !require(`${__hooks}/lib.js`).ehMod(e.auth)) {
@@ -229,12 +319,35 @@ onRecordUpdateRequest((e) => {
   e.next();
 }, "feed_posts");
 
+// feed delete: so o autor ou o dono do site apaga (moderador nao apaga
+// post dos outros). Trava no hook alem da deleteRule da colecao
+// (autor = @request.auth.id || role = owner), para valer mesmo se a
+// regra da colecao derivar numa importacao.
+onRecordDeleteRequest((e) => {
+  if (!e.hasSuperuserAuth()) {
+    const autor = e.record.get("autor");
+    if (!e.auth || (e.auth.id !== autor && e.auth.get("role") !== "owner")) {
+      throw new ForbiddenError("só o autor da publicação ou o dono do site pode apagar");
+    }
+  }
+  e.next();
+}, "feed_posts");
+
 // tickets: autor forçado, nasce aberto
 onRecordCreateRequest((e) => {
   if (!e.hasSuperuserAuth() && e.auth) {
-    e.record.set("autor", e.auth.id);
-    e.record.set("username", e.auth.get("username") || "");
-    if (!e.record.get("status")) e.record.set("status", "aberto");
+    // dono/moderador liberando emblema ou confirmando streak grava em nome da conta alvo
+    // (inclusive a própria), já aprovado; usuário comum nunca se
+    // autoaprova: o ticket dele nasce aberto para a moderação conferir
+    const liberacao = require(`${__hooks}/lib.js`).ehMod(e.auth) &&
+      (e.record.get("tipo") === "emblema" || e.record.get("tipo") === "ranking") && e.record.get("username");
+    if (!liberacao) {
+      e.record.set("autor", e.auth.id);
+      e.record.set("username", e.auth.get("username") || "");
+      e.record.set("status", "aberto");
+    } else if (!e.record.get("status")) {
+      e.record.set("status", "aberto");
+    }
     if (!e.record.get("numero")) {
       e.record.set("numero", "SP-" + Date.now().toString(36).toUpperCase());
     }
