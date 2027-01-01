@@ -69,7 +69,7 @@ routerAdd("POST", "/api/sp/rpc/{nome}", (e) => {
     if (nome === "fila_dono_pausar") { fila.set("pausada", !!b.p_pausada); $app.save(fila); return e.json(200, true); }
     if (nome === "fila_dono_limpar") return e.json(200, lib.limpar(fila));
     if (nome === "fila_dono_formato") {
-      if (b.p_formato !== "carta" && b.p_formato !== "faixa") return e.json(400, { erro: "formato invalido" });
+      if (["cantoneira","carta","faixa","integrada","rodape","dividida","icone","desafio"].indexOf(b.p_formato) === -1) return e.json(400, { erro: "formato invalido" });
       fila.set("formato", b.p_formato); $app.save(fila); return e.json(200, true);
     }
     if (nome === "fila_gerar_token_mod") {
@@ -279,15 +279,18 @@ onRecordUpdateRequest((e) => {
       throw new ForbiddenError("só a própria conta, moderador ou dono edita este perfil");
     }
     // virou parceiro: código de afiliado nasce do nick, se ainda não tem
-    if (souDono && e.record.get("role") === "partner" && !e.record.get("partner_code")) {
-      e.record.set("partner_code", require(`${__hooks}/lib.js`).slug(e.record.get("username")));
+    if (souDono && e.record.get("role") === "partner") {
+      e.record.set("can_post_promo", true);
+      if (!e.record.get("partner_code")) {
+        e.record.set("partner_code", require(`${__hooks}/lib.js`).slug(e.record.get("username")));
+      }
     }
   }
   e.next();
 }, "users");
 
 // feed: autor é quem está logado (nunca o que o cliente mandar);
-// divulgação só com liberação (can_post_promo) ou equipe
+// divulgação: parceiro já é liberado; demais só com liberação ou equipe
 onRecordCreateRequest((e) => {
   if (!e.hasSuperuserAuth() && e.auth) {
     // dono/moderador concedendo XP/prestígio grava em nome da conta alvo;
@@ -302,7 +305,7 @@ onRecordCreateRequest((e) => {
     }
     if (e.record.get("text") && !e.record.get("texto")) e.record.set("texto", e.record.get("text"));
     if (e.record.get("texto") && !e.record.get("text")) e.record.set("text", e.record.get("texto"));
-    if (e.record.get("type") === "divulgacao" && !e.auth.get("can_post_promo") && !require(`${__hooks}/lib.js`).ehMod(e.auth)) {
+    if (e.record.get("type") === "divulgacao" && e.auth.get("role") !== "partner" && !e.auth.get("can_post_promo") && !require(`${__hooks}/lib.js`).ehMod(e.auth)) {
       throw new ForbiddenError("divulgação no feed precisa de liberação da moderação");
     }
     e.record.set("liberado", true);
