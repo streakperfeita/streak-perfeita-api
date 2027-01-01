@@ -37,12 +37,55 @@ routerAdd("POST", "/api/sp/rpc/{nome}", (e) => {
     if (nome === "fila_mod_pausar") { fila.set("pausada", !!b.p_pausada); $app.save(fila); return e.json(200, true); }
     if (nome === "fila_mod_limpar") return e.json(200, lib.limpar(fila));
   }
+  if (nome === "validar_codigo_parceiro") {
+    const codigo = lib.slug(b.p_codigo || b.codigo || "");
+    if (!codigo) return e.json(200, null);
+    const cards = $app.findRecordsByFilter("partner_cards",
+      "slug = {:c} || ref = {:c}", "", 1, 0, { c: codigo });
+    const card = cards.find((c) => c.get("bio") !== "__removido__");
+    if (!card) return e.json(200, null);
+    return e.json(200, { slug: card.get("slug"), ref: card.get("ref") || card.get("slug"),
+                         nome: card.get("nome") || card.get("username") || card.get("slug") });
+  }
+  if (nome === "parceiro_cadastros") {
+    if (!e.auth) return precisaLogin();
+    const pedido = lib.slug(b.p_ref || b.ref || "");
+    const meu = lib.slug(e.auth.get("partner_code") || e.auth.get("username") || "");
+    const ref = e.auth.get("role") === "owner" ? (pedido || meu) : meu;
+    if (!ref || (e.auth.get("role") !== "owner" && e.auth.get("role") !== "partner"))
+      return e.json(403, { erro: "só parceiro ou dono vê os cadastros do link" });
+    const indicados = $app.findRecordsByFilter("users", "referred_by = {:r}", "", 5000, 0, { r: ref });
+    const vistos = {};
+    indicados.forEach((u) => { vistos[lib.slug(u.get("username"))] = 1; });
+    try {
+      const copias = $app.findRecordsByFilter("site_settings", "key ~ {:k}", "", 5000, 0, { k: "ref:" });
+      copias.forEach((r) => {
+        let v = r.get("value");
+        if (typeof v === "string") { try { v = JSON.parse(v); } catch (err) { v = {}; } }
+        if (v && lib.slug(v.ref) === ref) vistos[lib.slug(v.username || String(r.get("key")).slice(4))] = 1;
+      });
+    } catch (err) {}
+    return e.json(200, { total: Object.keys(vistos).filter(Boolean).length });
+  }
+  if (nome === "marcar_indicacao") {
+    if (!e.auth) return precisaLogin();
+    const ref = lib.slug(b.p_ref || b.ref || "");
+    if (!ref || ref === lib.slug(e.auth.get("username"))) return e.json(200, { ok: false });
+    const cards = $app.findRecordsByFilter("partner_cards",
+      "slug = {:c} || ref = {:c}", "", 1, 0, { c: ref });
+    if (!cards.length || cards[0].get("bio") === "__removido__") return e.json(200, { ok: false });
+    if (!e.auth.get("referred_by")) {
+      e.auth.set("referred_by", cards[0].get("ref") || cards[0].get("slug"));
+      $app.save(e.auth);
+    }
+    return e.json(200, { ok: true });
+  }
   if (nome.startsWith("fila_dono_") || nome === "fila_gerar_token_mod" || nome === "fila_revogar_token_mod") {
     if (!e.auth) return precisaLogin();
     if (nome === "fila_dono_garantir") {
       let fila = lib.filaDoDono(e.auth.id);
       if (fila) return e.json(200, { username: fila.get("username"), pausada: !!fila.get("pausada"), formato: fila.get("formato") || "carta" });
-      const base = require(`${__hooks}/lib.js`).slug(b.p_username) || require(`${__hooks}/lib.js`).slug(e.auth.get("username")) || "streamer";
+      const base = require(`${__hooks}/lib.js`).slug(e.auth.get("username")) || "streamer";
       for (let i = 0; i < 20; i++) {
         const candidato = i === 0 ? base : base + "-" + (i + 1);
         if (lib.filaDoUsuario(candidato)) continue;
@@ -92,12 +135,6 @@ routerAdd("GET", "/api/sp/fila-publica", (e) => {
   if (!fila) return e.json(200, { pausada: false, formato: "carta", pedidos: [] });
   return e.json(200, lib.filaJSON(fila, false));
 });
-routerAdd("GET", "/api/sp/fila-mod", (e) => {
-  const lib = require(`${__hooks}/lib.js`);
-  const fila = lib.filaPorToken(e.request.url.query().get("token") || "");
-  if (!fila) return e.json(403, { erro: "Link do moderador inválido." });
-  return e.json(200, lib.filaJSON(fila, true));
-});
 routerAdd("POST", "/api/sp/fila-mod/adicionar", (e) => {
   const lib = require(`${__hooks}/lib.js`);
   const body = e.requestInfo().body || {};
@@ -145,7 +182,7 @@ routerAdd("POST", "/api/sp/premium-pix", (e) => {
     const campo = broadcast ? "broadcast_until" : "premium_until";
     const atual = comprador.get(campo) ? new Date(comprador.get(campo)).getTime() : 0;
     const ate = String(rec.get("plano")).includes("temporada")
-      ? fimTemporada()
+      ? new Date(Math.max(atual, Date.now() + 30 * 864e5, fimTemporada().getTime()))
       : new Date(Math.max(Date.now(), atual) + 30 * 864e5);
     comprador.set(campo, ate.toISOString());
     if (!broadcast) comprador.set("premium_plan", rec.get("plano"));
@@ -158,7 +195,7 @@ routerAdd("POST", "/api/sp/premium-pix", (e) => {
       try {
         const cards = $app.findRecordsByFilter("partner_cards",
           "slug = {:s}", "", 1, 0, { s: rec.get("partner_slug") });
-        if (cards.length && cards[0].get("comissao_pct")) pct = cards[0].get("comissao_pct");
+        if (cards.length && cards[0].get("comissao_pct") >= 0) pct = Math.min(100, cards[0].get("comissao_pct"));
       } catch (err) {}
       rec.set("commission_pct", pct);
       rec.set("commission_cents", Math.round(rec.get("amount_cents") * pct / 100));
@@ -278,6 +315,12 @@ onRecordUpdateRequest((e) => {
     if (e.record.id !== e.auth.id && !souMod) {
       throw new ForbiddenError("só a própria conta, moderador ou dono edita este perfil");
     }
+    if (e.record.id !== e.auth.id && souMod && !souDono) {
+      for (const campo of ["username", "email", "avatar_url", "banner", "title",
+                           "main_killer", "main_survivor", "referred_by"]) {
+        e.record.set(campo, orig.get(campo));
+      }
+    }
     // virou parceiro: código de afiliado nasce do nick, se ainda não tem
     if (souDono && e.record.get("role") === "partner") {
       e.record.set("can_post_promo", true);
@@ -299,6 +342,12 @@ onRecordCreateRequest((e) => {
     const concessao = require(`${__hooks}/lib.js`).ehMod(e.auth) &&
       /^sp-social:(prestigio(-set)?:\d+|xp:admin:-?\d+)$/.test(linkEvento) &&
       e.record.get("username");
+    if (!concessao && /^sp-(feed:)?social:/.test(linkEvento)) {
+      throw new ForbiddenError("evento de XP/prestígio só a moderação concede");
+    }
+    if (linkEvento && !concessao && !/^https:\/\//i.test(linkEvento)) {
+      throw new ForbiddenError("link precisa começar com https://");
+    }
     if (!concessao) {
       e.record.set("autor", e.auth.id);
       e.record.set("username", e.auth.get("username") || "");
@@ -315,6 +364,9 @@ onRecordCreateRequest((e) => {
 onRecordUpdateRequest((e) => {
   if (!e.hasSuperuserAuth() && e.auth && !require(`${__hooks}/lib.js`).ehMod(e.auth)) {
     const orig = e.record.original();
+    if (orig.get("autor") !== e.auth.id) throw new ForbiddenError("só o autor edita esta publicação");
+    const linkNovo = String(e.record.get("link") || "");
+    if (linkNovo && !/^https:\/\//i.test(linkNovo)) throw new ForbiddenError("link precisa começar com https://");
     e.record.set("autor", orig.get("autor"));
     e.record.set("username", orig.get("username"));
     e.record.set("type", orig.get("type"));
@@ -360,6 +412,17 @@ onRecordCreateRequest((e) => {
   e.next();
 }, "tickets");
 
+onRecordUpdateRequest((e) => {
+  if (!e.hasSuperuserAuth() && e.auth && !require(`${__hooks}/lib.js`).ehMod(e.auth)) {
+    const orig = e.record.original();
+    if (orig.get("autor") !== e.auth.id) throw new ForbiddenError("só o autor ou a moderação altera este ticket");
+    for (const campo of ["autor", "username", "tipo", "status", "resposta", "numero"]) {
+      e.record.set(campo, orig.get(campo));
+    }
+  }
+  e.next();
+}, "tickets");
+
 // settings: dono tudo; logado só overlay:/ref:/parceiro: do próprio slug
 onRecordCreateRequest((e) => { require(`${__hooks}/lib.js`).travaSettings(e); e.next(); }, "site_settings");
 onRecordUpdateRequest((e) => { require(`${__hooks}/lib.js`).travaSettings(e); e.next(); }, "site_settings");
@@ -387,6 +450,7 @@ onRecordCreateRequest((e) => {
 onRecordUpdateRequest((e) => {
   if (!e.hasSuperuserAuth() && e.auth && !require(`${__hooks}/lib.js`).ehMod(e.auth)) {
     const orig = e.record.original();
+    if (orig.get("dono") !== e.auth.id) throw new ForbiddenError("só o dono do time altera este cadastro");
     e.record.set("dono", orig.get("dono"));
     e.record.set("streak_validada", orig.get("streak_validada"));
     e.record.set("validado_por", orig.get("validado_por"));
@@ -402,11 +466,51 @@ onRecordUpdateRequest((e) => {
 onRecordUpdateRequest((e) => {
   if (!e.hasSuperuserAuth()) {
     const orig = e.record.original();
-    for (const campo of ["comprador", "username", "plan", "amount_cents", "partner_slug",
-                         "ref", "commission_pct", "commission_cents", "premium_until",
-                         "paid_at", "status", "produto", "product"]) {
+    for (const campo of ["comprador", "username", "plan", "plano", "amount_cents",
+                         "valor_centavos", "partner_slug", "partner_code", "user_id_texto",
+                         "ref", "commission_pct", "commission_cents", "comissao_centavos",
+                         "premium_until", "paid_at", "status", "produto", "product"]) {
       e.record.set(campo, orig.get(campo));
+    }
+    if (!e.auth || e.auth.get("role") !== "owner") {
+      e.record.set("commission_status", orig.get("commission_status"));
     }
   }
   e.next();
 }, "premium_orders");
+
+/* ---------------- privacidade dos campos internos ----------------
+   users/partner_cards/site_settings têm leitura pública para perfil,
+   vitrine e overlay funcionarem deslogado. Sem isto, a API entregava
+   validade Premium, comissão, código duplicado e quem indicou de todo
+   mundo. O enrich roda em list/view/create/update/realtime: público só
+   recebe premium_ativo (sim/não); detalhe só a própria conta ou o dono.
+   O código de afiliado do card (slug/ref) continua público de propósito:
+   é o link que o streamer divulga no chat. A lógica mora no lib.js
+   porque os handlers rodam isolados. */
+onRecordEnrich((e) => { require(`${__hooks}/lib.js`).enrichUsers(e); e.next(); }, "users");
+onRecordEnrich((e) => { require(`${__hooks}/lib.js`).enrichPartnerCards(e); e.next(); }, "partner_cards");
+onRecordEnrich((e) => { require(`${__hooks}/lib.js`).enrichSiteSettings(e); e.next(); }, "site_settings");
+onRecordEnrich((e) => { require(`${__hooks}/lib.js`).enrichPremiumOrders(e); e.next(); }, "premium_orders");
+
+/* Esconder o campo não basta: filtrar por ele revelaria quem indicou
+   quem (a lista voltaria só com os indicados). Filtro/ordenação por
+   campo interno só para o dono; o site usa as RPCs para o resto. */
+onRecordsListRequest((e) => { require(`${__hooks}/lib.js`).guardaFiltroInterno(e, "users"); e.next(); }, "users");
+onRecordsListRequest((e) => { require(`${__hooks}/lib.js`).guardaFiltroInterno(e, "partner_cards"); e.next(); }, "partner_cards");
+onRecordsListRequest((e) => { require(`${__hooks}/lib.js`).guardaFiltroInterno(e, "site_settings"); e.next(); }, "site_settings");
+onRecordsListRequest((e) => { require(`${__hooks}/lib.js`).guardaFiltroInterno(e, "premium_orders"); e.next(); }, "premium_orders");
+
+/* slug do username único: joao.silva, joaosilva e "João Silva" geram o
+   mesmo link de overlay/perfil/fila, e nome longo corta em 24 no slug.
+   Handler separado, registrado depois das travas de conta acima (que já
+   revertem username quando moderador edita outra conta): conta atual
+   sem trocar o username não é afetada; username novo/trocado não pode
+   colidir com slug de outra conta nem com link antigo gravado. */
+onRecordCreateRequest((e) => { require(`${__hooks}/lib.js`).travaUsername(e, true); e.next(); }, "users");
+onRecordUpdateRequest((e) => { require(`${__hooks}/lib.js`).travaUsername(e, false); e.next(); }, "users");
+
+/* premium_ativo precisa ser campo de verdade para sobreviver ao
+   fields= das listas leves; o enrich recalcula o valor na leitura,
+   então validade vencida nunca fica "ativa" por campo velho. */
+onBootstrap((e) => { e.next(); require(`${__hooks}/lib.js`).garantirPremiumAtivo(); });
