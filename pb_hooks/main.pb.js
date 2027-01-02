@@ -112,7 +112,7 @@ routerAdd("POST", "/api/sp/rpc/{nome}", (e) => {
     if (nome === "fila_dono_pausar") { fila.set("pausada", !!b.p_pausada); $app.save(fila); return e.json(200, true); }
     if (nome === "fila_dono_limpar") return e.json(200, lib.limpar(fila));
     if (nome === "fila_dono_formato") {
-      if (["cantoneira","carta","faixa","integrada","rodape","dividida","icone","desafio"].indexOf(b.p_formato) === -1) return e.json(400, { erro: "formato invalido" });
+      if (["cantoneira","carta","faixa","integrada","rodape","dividida","icone","desafio","resgates","resgates-v"].indexOf(b.p_formato) === -1) return e.json(400, { erro: "formato invalido" });
       fila.set("formato", b.p_formato); $app.save(fila); return e.json(200, true);
     }
     if (nome === "fila_gerar_token_mod") {
