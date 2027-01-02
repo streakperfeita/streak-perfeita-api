@@ -342,10 +342,14 @@ onRecordCreateRequest((e) => {
     const concessao = require(`${__hooks}/lib.js`).ehMod(e.auth) &&
       /^sp-social:(prestigio(-set)?:\d+|xp:admin:-?\d+)$/.test(linkEvento) &&
       e.record.get("username");
-    if (!concessao && /^sp-(feed:)?social:/.test(linkEvento)) {
+    // eventos sociais comuns (amizade, curtida e visita de perfil e
+    // notificacao lida) qualquer conta logada grava em nome proprio;
+    // XP/prestigio continuam exclusivos da moderacao
+    const socialComum = /^sp-(feed:)?social:(amigo:[a-z0-9_-]+:(pedido|aceitar|recusar|cancelar|desfazer)|like:[a-z0-9_-]+(:(curtida|descurtida))?|visita:[a-z0-9_-]+|lida:.+)$/.test(linkEvento);
+    if (!concessao && !socialComum && /^sp-(feed:)?social:/.test(linkEvento)) {
       throw new ForbiddenError("evento de XP/prestígio só a moderação concede");
     }
-    if (linkEvento && !concessao && !/^https:\/\//i.test(linkEvento)) {
+    if (linkEvento && !concessao && !socialComum && !/^https:\/\//i.test(linkEvento)) {
       throw new ForbiddenError("link precisa começar com https://");
     }
     if (!concessao) {
